@@ -9,19 +9,24 @@ export EASTSTAR_TUI_STATE='Z:\wine-state\profile'
 stty -echo
 
 # Compile the Windows launcher's own source from the supplied Slim.
-# Keep Wine DPAPI settings local. Wine's PTY does not render the original RGB sequences correctly.
-anchor='configPath = Path.Combine(directory,'
-input_anchor='GetNumberOfConsoleInputEvents(handle, out available)'
-if [ ! -f "$source" ] || [ "$(grep -Fc "$anchor" "$source" || true)" != 1 ] ||
-        [ "$(grep -Fc "$input_anchor" "$source" || true)" != 1 ]; then
-    echo 'This Slim needs a compatible EastStarDedicatedServerStart.cs for the interactive console.' >&2
-    exit 1
-fi
+# Keep Wine DPAPI settings local and render the original log colors with console attributes.
+for anchor in 'configPath = Path.Combine(directory,' \
+    'GetNumberOfConsoleInputEvents(handle, out available)' \
+    'SupportsLogColor = GetConsoleMode(outputHandle, out originalOutputMode) &&' \
+    'Console.Write(text + DefaultLogColor + new string('; do
+    if [ ! -f "$source" ] || [ "$(grep -Fc "$anchor" "$source" || true)" != 1 ]; then
+        echo 'This Slim needs a compatible EastStarDedicatedServerStart.cs for the interactive console.' >&2
+        exit 1
+    fi
+done
 sed -e 's/configPath = Path.Combine(directory,/configPath = Path.Combine(Environment.GetEnvironmentVariable("EASTSTAR_TUI_STATE") ?? directory,/' \
     -e '/SupportsLogColor = GetConsoleMode(outputHandle, out originalOutputMode) &&/{
         N
-        s/SupportsLogColor =.*/GetConsoleMode(outputHandle, out originalOutputMode);/
+        s/SupportsLogColor =.*/SupportsLogColor = GetConsoleMode(outputHandle, out originalOutputMode);/
     }' \
+    -e '/Console.Write(text + DefaultLogColor + new string(/c\
+        ConsoleLauncher.DrawLogColors(text, Math.Max(0, cells - width));
+    ' \
     -e '/if (!GetNumberOfConsoleInputEvents(handle, out available)/i\
         ConsoleLauncher.ReadHostEvents(onKey, onScroll);
     ' "$source" >"$session/WindowsConsole.cs"

@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 internal static class ConsoleLauncher
@@ -12,6 +13,13 @@ internal static class ConsoleLauncher
     private const string EventsFile = @"Z:\tmp\eaststar\wheel";
     private const string StopFile = @"Z:\tmp\eaststar\stop";
     private static readonly StringBuilder EventLine = new StringBuilder();
+    private static readonly Regex LogStyle =
+        new Regex(@"\x1b\[(?:39;49|38;2;([0-9]{1,3});([0-9]{1,3});([0-9]{1,3});49)m");
+    private static readonly ConsoleColor[] LogHues =
+    {
+        ConsoleColor.Red, ConsoleColor.Yellow, ConsoleColor.Green,
+        ConsoleColor.Cyan, ConsoleColor.Blue, ConsoleColor.Magenta
+    };
     private static long eventOffset;
     private static bool stopSent;
 
@@ -171,6 +179,54 @@ internal static class ConsoleLauncher
             int.TryParse(parts[1], out direction) && (direction == -1 || direction == 1) &&
             row >= 1 && row <= Console.WindowHeight)
             onScroll(row - 1 + Console.WindowTop, direction * 3);
+    }
+
+    internal static void DrawLogColors(string text, int padding)
+    {
+        ConsoleColor normal = Console.ForegroundColor;
+        ConsoleColor current = normal;
+        int offset = 0;
+        try
+        {
+            foreach (Match style in LogStyle.Matches(text))
+            {
+                if (style.Index > offset)
+                    Console.Write(text.Substring(offset, style.Index - offset));
+
+                ConsoleColor next = style.Groups[1].Success ? ClosestLogHue(style) : normal;
+                if (next != current)
+                {
+                    Console.ForegroundColor = next;
+                    current = next;
+                }
+                offset = style.Index + style.Length;
+            }
+            if (offset < text.Length)
+                Console.Write(text.Substring(offset));
+        }
+        finally
+        {
+            if (current != normal)
+                Console.ForegroundColor = normal;
+        }
+        if (padding > 0)
+            Console.Write(new string(' ', padding));
+    }
+
+    private static ConsoleColor ClosestLogHue(Match style)
+    {
+        int red = int.Parse(style.Groups[1].Value, CultureInfo.InvariantCulture);
+        int green = int.Parse(style.Groups[2].Value, CultureInfo.InvariantCulture);
+        int blue = int.Parse(style.Groups[3].Value, CultureInfo.InvariantCulture);
+        int max = Math.Max(red, Math.Max(green, blue));
+        int spread = max - Math.Min(red, Math.Min(green, blue));
+        if (spread < 24)
+            return max >= 160 ? ConsoleColor.Gray : ConsoleColor.DarkGray;
+
+        double hue = max == red ? (green - blue) / (double)spread
+            : max == green ? 2 + (blue - red) / (double)spread
+            : 4 + (red - green) / (double)spread;
+        return LogHues[(int)Math.Floor(hue + 6.5) % LogHues.Length];
     }
 
     [DllImport("kernel32.dll")]
