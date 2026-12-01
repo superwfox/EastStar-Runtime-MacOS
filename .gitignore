@@ -1,0 +1,5 @@
+/EastStar-Dedicated-Slim/
+token.json
+*.7z
+/.DS_Store
+__pycache__/
