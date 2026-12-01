@@ -1,3 +1,5 @@
 *
 !Dockerfile
 !entrypoint.sh
+!tui.sh
+!ConsoleLauncher.cs

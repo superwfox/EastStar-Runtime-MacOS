@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 
+from terminal import attach_console
+
 
 RUNTIME = Path(__file__).resolve().parent
 SLIM = RUNTIME.parent / "EastStar-Dedicated-Slim"
@@ -236,7 +238,7 @@ def ensure_guest_dns():
 
 def ensure_image():
     fingerprint = hashlib.sha256()
-    for name in ("Dockerfile", "entrypoint.sh"):
+    for name in ("Dockerfile", "entrypoint.sh", "tui.sh", "ConsoleLauncher.cs"):
         fingerprint.update((RUNTIME / name).read_bytes())
     image = f"eaststar-runtime-macos:{fingerprint.hexdigest()[:12]}"
     if docker("image", "inspect", image, capture=True, check=False).returncode:
@@ -270,15 +272,28 @@ def follow_logs(*options):
 
 def start():
     validate_slim()
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
     with launch_lock():
         if len(os.fsencode(COLIMA_HOME / "_lima/_networks/user-v2/user-v2_qemu.sock")) >= 104:
             raise LaunchError("EastStar 的运行时目录过长，macOS 无法建立 VM 套接字。")
         if DOCKER_SOCKET.is_socket() and container_state()[:1] == ["running"]:
-            announce("EastStar 已在运行，正在打开日志。")
+            has_console = docker("inspect", "--format", "{{.Config.Tty}}", NAME,
+                                 capture=True).stdout.strip() == "true"
+            if not has_console:
+                announce("EastStar 已在后台运行。双击 Stop.command 关服后，可用 Start.command 打开互动控制台。")
         else:
             entry = select_token()
             if not entry:
                 return
+            has_console = interactive
+            console_options = []
+            if has_console:
+                if not (SLIM / "EastStarDedicatedServerStart.cs").is_file():
+                    raise LaunchError("Slim 缺少原版 EastStarDedicatedServerStart.cs，请重新生成开服包。")
+                console_options = [
+                    "--interactive", "--tty", "--env", "EASTSTAR_CONSOLE=tui",
+                    "--mount", "type=volume,source=eaststar-console,target=/wine-state",
+                ]
             install_tools()
             ensure_vm()
             ensure_guest_dns()
@@ -293,9 +308,28 @@ def start():
             docker("run", "--detach", "--init", "--platform", "linux/amd64", "--name", NAME,
                    "--user", guest_owner, "--publish", f"{port}:{port}/udp", "--mount", bind,
                    "--env", "EASTSTAR_SERVER_ID", "--env", "EASTSTAR_SERVER_KEY", "--env", f"EASTSTAR_PORT={port}",
-                   "--log-opt", "max-size=10m", "--log-opt", "max-file=3", image, port,
+                   "--log-opt", "max-size=10m", "--log-opt", "max-file=3", *console_options, image, port,
                    credentials=entry, capture=True)
             announce(f"EastStar 正在启动，等待游戏监听 UDP {port}。")
+    if has_console:
+        if interactive:
+            with (STATE / "console.lock").open("a") as console_lock:
+                try:
+                    fcntl.flock(console_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise LaunchError("这个专用服已在另一个 Terminal 窗口打开。") from None
+                cli = [str(TOOLS / "bin/docker"), "--host", f"unix://{DOCKER_SOCKET}"]
+                status = attach_console(
+                    [*cli, "attach", "--sig-proxy=false", NAME],
+                    [*cli, "exec", "--interactive", NAME, "sh", "-c",
+                     'until test -f /tmp/eaststar/wheel; do sleep 1; done; exec cat >> /tmp/eaststar/wheel'],
+                    vm_environment(),
+                )
+                if status:
+                    raise LaunchError(f"互动控制台退出（{status}）。可用 Stop.command 清理运行环境。")
+        else:
+            announce("EastStar 的互动控制台已在运行。用 Terminal 打开 Start.command 可重新连接。")
+        return
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         state = container_state()
@@ -318,7 +352,19 @@ def stop():
         status = container_state() if DOCKER_SOCKET.is_socket() else []
         if status[:1] == ["running"]:
             announce("正在关闭 EastStar。")
-            docker("stop", "--time", "25", NAME, capture=True)
+            interactive = docker("inspect", "--format", "{{.Config.Tty}}", NAME,
+                                 capture=True).stdout.strip() == "true"
+            if interactive:
+                request = docker("exec", NAME, "sh", "-c",
+                                 "mkdir -p /tmp/eaststar && touch /tmp/eaststar/stop",
+                                 capture=True, check=False)
+                if request.returncode == 0:
+                    try:
+                        docker("wait", NAME, capture=True, timeout=25)
+                    except subprocess.TimeoutExpired:
+                        pass
+            if container_state()[:1] == ["running"]:
+                docker("stop", "--time", "25", NAME, capture=True)
         if status:
             docker("rm", NAME, capture=True)
         if colima("status", capture=True, check=False).returncode == 0:
