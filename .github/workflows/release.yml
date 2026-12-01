@@ -1,0 +1,143 @@
+name: Publish macOS runtime
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ASSET_NAME: EastStar-Runtime-MacOS.zip
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Validate and package the runtime
+        shell: bash
+        run: |
+          for script in Start.command Stop.command runtime/launch.sh; do
+            bash -n "$script"
+          done
+          for script in runtime/entrypoint.sh runtime/tui.sh; do
+            sh -n "$script"
+          done
+
+          git archive --format=zip --prefix=EastStar-Runtime-MacOS/ \
+            --output="$RUNNER_TEMP/$ASSET_NAME" "$GITHUB_SHA" \
+            README.md Start.command Stop.command runtime
+
+          python3 - <<'PY'
+          import os
+          import stat
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          for file in Path("runtime").glob("*.py"):
+              compile(file.read_bytes(), str(file), "exec")
+
+          asset = Path(os.environ["RUNNER_TEMP"]) / os.environ["ASSET_NAME"]
+          root = "EastStar-Runtime-MacOS/"
+          with ZipFile(asset) as archive:
+              damaged = archive.testzip()
+              if damaged:
+                  raise SystemExit(f"Corrupt ZIP entry: {damaged}")
+              for entry in archive.infolist():
+                  name = Path(entry.filename)
+                  if name.name.casefold() == "token.json" or name.suffix.casefold() in {
+                      ".7z", ".dll", ".exe", ".rpak", ".starpak", ".vpk",
+                  }:
+                      raise SystemExit(f"Unexpected runtime asset: {entry.filename}")
+              for name in ("Start.command", "Stop.command", "runtime/entrypoint.sh", "runtime/tui.sh"):
+                  if not (archive.getinfo(root + name).external_attr >> 16) & stat.S_IXUSR:
+                      raise SystemExit(f"ZIP entry is not executable: {name}")
+              for name in ("README.md", "runtime/Dockerfile", "runtime/runtime.py",
+                           "runtime/terminal.py", "runtime/ConsoleLauncher.cs"):
+                  archive.getinfo(root + name)
+          PY
+
+      - name: Publish the release
+        shell: bash
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import itertools
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          sha = os.environ["GITHUB_SHA"]
+          repo = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
+          tag = f"macos-{sha[:12]}"
+          asset = Path(os.environ["RUNNER_TEMP"]) / os.environ["ASSET_NAME"]
+          data = asset.read_bytes()
+          digest = "sha256:" + hashlib.sha256(data).hexdigest()
+
+          def request(method, url, *, payload=None, content=None):
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": "Bearer " + os.environ["RELEASE_TOKEN"],
+                  "X-GitHub-Api-Version": "2026-03-10",
+              }
+              if payload is not None:
+                  content = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              elif content is not None:
+                  headers["Content-Type"] = "application/zip"
+              with urlopen(Request(url, data=content, headers=headers, method=method), timeout=60) as response:
+                  body = response.read()
+                  return json.loads(body) if body else None
+
+          def find_release():
+              for page in itertools.count(1):
+                  batch = request("GET", f"{repo}/releases?per_page=100&page={page}")
+                  for release in batch:
+                      if release["tag_name"] == tag:
+                          return release
+                  if len(batch) < 100:
+                      return None
+
+          message = subprocess.check_output(["git", "cat-file", "commit", sha]).split(b"\n\n", 1)[1].decode("utf-8")
+          title = next((line.strip() for line in message.splitlines() if line.strip()), tag)
+          release = find_release()
+          if release is None:
+              release = request("POST", f"{repo}/releases", payload={
+                  "tag_name": tag, "target_commitish": sha, "name": title, "body": message,
+                  "draft": True, "generate_release_notes": False,
+              })
+          if release["target_commitish"] != sha:
+              raise SystemExit(f"Release {tag} targets a different commit.")
+
+          attached = next((entry for entry in release["assets"] if entry["name"] == asset.name), None)
+          if release["draft"] and attached and attached["state"] == "starter":
+              request("DELETE", f"{repo}/releases/assets/{attached['id']}")
+              attached = None
+          if release["draft"] and attached is None:
+              upload = release["upload_url"].split("{", 1)[0]
+              attached = request("POST", f"{upload}?{urlencode({'name': asset.name})}", content=data)
+          if (attached is None or attached["state"] != "uploaded" or attached["size"] != len(data)
+                  or attached.get("digest") not in (None, digest)):
+              raise SystemExit(f"Release {tag} has an incomplete or mismatched ZIP.")
+
+          if release["draft"]:
+              main = request("GET", f"{repo}/git/ref/heads/main")["object"]["sha"]
+              release = request("PATCH", f"{repo}/releases/{release['id']}", payload={
+                  "draft": False, "make_latest": "true" if main == sha else "false",
+              })
+          print(release["html_url"])
+          PY
