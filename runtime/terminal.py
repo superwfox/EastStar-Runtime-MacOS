@@ -1,4 +1,4 @@
-"""Bridge a macOS Terminal PTY to Wine and relay its mouse wheel events."""
+"""Bridge a macOS Terminal PTY and its console events to Wine."""
 
 import errno
 import fcntl
@@ -31,22 +31,24 @@ def split_input(data):
     return data, b""
 
 
-def relay_input(data, terminal, events):
-    def send_event(event):
-        try:
-            events.write(event)
-            events.flush()
-        except BrokenPipeError:
-            pass
+def send_event(events, event):
+    try:
+        events.write(event)
+        events.flush()
+    except BrokenPipeError:
+        pass
 
+
+def relay_input(data, terminal, events):
     if data == b"\x1b":
-        send_event(b"escape\n")
+        send_event(events, b"escape\n")
         return
 
     def wheel(match):
         code, row = int(match[1]), int(match[2])
         if match[3] == b"M" and (code & 0xC3) in (64, 65):
-            send_event(f"{row} {1 if (code & 1) == 0 else -1}\n".encode("ascii"))
+            direction = 1 if (code & 1) == 0 else -1
+            send_event(events, f"{row} {direction}\n".encode("ascii"))
         return b""
 
     data = MOUSE.sub(wheel, data)
@@ -72,28 +74,34 @@ def attach_console(command, events_command, env):
     original = termios.tcgetattr(input_fd)
     master, slave = pty.openpty()
 
-    def resize():
-        size = os.get_terminal_size(input_fd)
+    def resize_pty(size):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", size.lines, size.columns, 0, 0))
-        return size
+
+    def send_size(events, size):
+        send_event(events, f"resize {size.columns} {size.lines}\n".encode("ascii"))
 
     try:
-        size = resize()
+        size = os.get_terminal_size(input_fd)
+        resize_pty(size)
         tty.setraw(input_fd)
         output.write(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h")
         output.flush()
         with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env) as console:
             with subprocess.Popen(events_command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, env=env) as wheel:
+                                  stderr=subprocess.DEVNULL, env=env) as events:
+                send_size(events.stdin, size)
                 pending = b""
                 last_input = 0
                 try:
                     while True:
-                        if os.get_terminal_size(input_fd) != size:
-                            size = resize()
+                        current_size = os.get_terminal_size(input_fd)
+                        if current_size != size:
+                            size = current_size
+                            resize_pty(size)
                             if console.poll() is None:
                                 console.send_signal(signal.SIGWINCH)
-                        readable, _, _ = select.select([input_fd, master], [], [], 0.05 if pending else 0.15)
+                            send_size(events.stdin, size)
+                        readable, _, _ = select.select([input_fd, master], [], [], 0.05 if pending else 0.06)
                         if master in readable:
                             try:
                                 chunk = os.read(master, 65536)
@@ -111,14 +119,14 @@ def attach_console(command, events_command, env):
                                 break
                             last_input = time.monotonic()
                             data, pending = split_input(pending + chunk)
-                            relay_input(data, master, wheel.stdin)
+                            relay_input(data, master, events.stdin)
                         elif pending and time.monotonic() - last_input >= 0.05:
-                            relay_input(pending, master, wheel.stdin)
+                            relay_input(pending, master, events.stdin)
                             pending = b""
                         if console.poll() is not None and master not in readable:
                             break
                 finally:
-                    terminate(wheel)
+                    terminate(events)
                     terminate(console)
             return console.returncode
     finally:

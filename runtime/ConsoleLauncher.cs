@@ -173,12 +173,49 @@ internal static class ConsoleLauncher
             return;
         }
 
-        int row, direction;
         string[] parts = line.Split(' ');
+        if (parts.Length == 3 && parts[0] == "resize")
+        {
+            short columns, rows;
+            if (short.TryParse(parts[1], out columns) && short.TryParse(parts[2], out rows) &&
+                columns >= 5 && rows >= 2 && columns * rows <= 1000000)
+                MatchTerminalSize(columns, rows);
+            return;
+        }
+
+        int row, direction;
         if (parts.Length == 2 && int.TryParse(parts[0], out row) &&
             int.TryParse(parts[1], out direction) && (direction == -1 || direction == 1) &&
             row >= 1 && row <= Console.WindowHeight)
             onScroll(row - 1 + Console.WindowTop, direction * 3);
+    }
+
+    private static void MatchTerminalSize(short columns, short rows)
+    {
+        int bufferWidth = Console.BufferWidth;
+        int bufferHeight = Console.BufferHeight;
+        IntPtr output = GetStdHandle(-11);
+        var buffer = new ConsoleCoord { X = columns, Y = rows };
+        if (columns > bufferWidth || rows > bufferHeight)
+        {
+            var expanded = new ConsoleCoord
+            {
+                X = (short)Math.Max(bufferWidth, columns),
+                Y = (short)Math.Max(bufferHeight, rows)
+            };
+            if (!SetConsoleScreenBufferSize(output, expanded))
+                return;
+        }
+
+        if (Console.WindowWidth != columns || Console.WindowHeight != rows ||
+            Console.WindowLeft != 0 || Console.WindowTop != 0)
+        {
+            var window = new ConsoleRect { Right = (short)(columns - 1), Bottom = (short)(rows - 1) };
+            if (!SetConsoleWindowInfo(output, true, ref window))
+                return;
+        }
+        if (Console.BufferWidth != columns || Console.BufferHeight != rows)
+            SetConsoleScreenBufferSize(output, buffer);
     }
 
     internal static void DrawLogColors(string text, int padding)
@@ -235,4 +272,24 @@ internal static class ConsoleLauncher
     [DllImport("kernel32.dll")]
     private static extern bool SetConsoleOutputCP(uint codePage);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ConsoleCoord
+    {
+        public short X, Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ConsoleRect
+    {
+        public short Left, Top, Right, Bottom;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetStdHandle(int handle);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool SetConsoleScreenBufferSize(IntPtr output, ConsoleCoord size);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool SetConsoleWindowInfo(IntPtr output, bool absolute, ref ConsoleRect window);
 }
