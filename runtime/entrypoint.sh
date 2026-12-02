@@ -45,7 +45,7 @@ export WINEDLLOVERRIDES="mscoree=;$WINEDLLOVERRIDES"
 # The Windows console treats EOF as quit. Keep its input open and use it to stop.
 mkfifo "$HOME/console"
 exec 3<>"$HOME/console"
-wine64 ./NorthstarLauncher.exe -dedicated -multiple -eaststar-tui -port "$1" <&3 3>&- &
+wine64 ./NorthstarLauncher.exe -dedicated -multiple -eaststar-tui -port "$1" +fps_max 60 <&3 3>&- &
 server_pid=$!
 shutdown() {
     printf 'quit\n' >&3

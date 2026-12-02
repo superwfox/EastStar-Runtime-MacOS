@@ -10,7 +10,9 @@ stty -echo
 
 # Compile the Windows launcher's own source from the supplied Slim.
 # Keep Wine DPAPI settings local and render the original log colors with console attributes.
+# Set the frame cap explicitly for headless Wine, where automatic frame pacing can stall the server.
 for anchor in 'configPath = Path.Combine(directory,' \
+    'start.Arguments = "-dedicated -multiple -eaststar-tui -port "' \
     'GetNumberOfConsoleInputEvents(handle, out available)' \
     'SupportsLogColor = GetConsoleMode(outputHandle, out originalOutputMode) &&' \
     'Console.Write(text + DefaultLogColor + new string('; do
@@ -20,6 +22,9 @@ for anchor in 'configPath = Path.Combine(directory,' \
     fi
 done
 sed -e 's/configPath = Path.Combine(directory,/configPath = Path.Combine(Environment.GetEnvironmentVariable("EASTSTAR_TUI_STATE") ?? directory,/' \
+    -e '/start[.]Arguments = "-dedicated -multiple -eaststar-tui -port "/a\
+            start.Arguments += " +fps_max 60";
+    ' \
     -e '/SupportsLogColor = GetConsoleMode(outputHandle, out originalOutputMode) &&/{
         N
         s/SupportsLogColor =.*/SupportsLogColor = GetConsoleMode(outputHandle, out originalOutputMode);/
