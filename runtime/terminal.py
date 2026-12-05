@@ -68,7 +68,7 @@ def terminate(process):
         process.wait()
 
 
-def attach_console(command, events_command, env):
+def attach_console(command, directory, env, events_path, stop_path):
     input_fd = sys.stdin.fileno()
     output = sys.stdout.buffer
     original = termios.tcgetattr(input_fd)
@@ -86,10 +86,10 @@ def attach_console(command, events_command, env):
         tty.setraw(input_fd)
         output.write(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h")
         output.flush()
-        with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env) as console:
-            with subprocess.Popen(events_command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, env=env) as events:
-                send_size(events.stdin, size)
+        with events_path.open("ab", buffering=0) as events:
+            with subprocess.Popen(command, cwd=directory, stdin=slave, stdout=slave, stderr=slave,
+                                  env=env, start_new_session=True) as console:
+                send_size(events, size)
                 pending = b""
                 last_input = 0
                 try:
@@ -100,7 +100,7 @@ def attach_console(command, events_command, env):
                             resize_pty(size)
                             if console.poll() is None:
                                 console.send_signal(signal.SIGWINCH)
-                            send_size(events.stdin, size)
+                            send_size(events, size)
                         readable, _, _ = select.select([input_fd, master], [], [], 0.05 if pending else 0.06)
                         if master in readable:
                             try:
@@ -117,21 +117,31 @@ def attach_console(command, events_command, env):
                             chunk = os.read(input_fd, 8192)
                             if not chunk:
                                 break
+                            if b"\x03" in chunk:
+                                stop_path.touch()
+                                chunk = chunk.replace(b"\x03", b"")
                             last_input = time.monotonic()
                             data, pending = split_input(pending + chunk)
-                            relay_input(data, master, events.stdin)
+                            relay_input(data, master, events)
                         elif pending and time.monotonic() - last_input >= 0.05:
-                            relay_input(pending, master, events.stdin)
+                            relay_input(pending, master, events)
                             pending = b""
                         if console.poll() is not None and master not in readable:
                             break
                 finally:
-                    terminate(events)
-                    terminate(console)
-            return console.returncode
+                    if console.poll() is None:
+                        stop_path.touch()
+                        try:
+                            console.wait(timeout=20)
+                        except subprocess.TimeoutExpired:
+                            terminate(console)
+                return console.returncode
     finally:
-        termios.tcsetattr(input_fd, termios.TCSAFLUSH, original)
+        try:
+            termios.tcsetattr(input_fd, termios.TCSAFLUSH, original)
+            output.write(b"\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h\x1b[0m")
+            output.flush()
+        except (OSError, termios.error):
+            pass
         os.close(master)
         os.close(slave)
-        output.write(b"\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h\x1b[0m")
-        output.flush()

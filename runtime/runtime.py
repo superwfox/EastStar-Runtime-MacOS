@@ -1,41 +1,46 @@
-import contextlib
-import csv
+import ctypes
 import fcntl
 import getpass
 import hashlib
-import io
+from http.client import HTTPException
 import json
+from lzma import LZMAError
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
+import shutil
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 from terminal import attach_console
 
 
 RUNTIME = Path(__file__).resolve().parent
 SLIM = RUNTIME.parent / "EastStar-Dedicated-Slim"
-SUPPORT = Path.home() / "Library/Caches/EastStar"
 INSTALL_ID = hashlib.sha256(os.fsencode(SLIM)).hexdigest()[:10]
-STATE = Path(os.environ.get("EASTSTAR_STATE_DIR", str(SUPPORT / INSTALL_ID)))
-TOOLS = STATE / "tools" / "0.10.3-2.2.0-29.7.2"
-COLIMA_HOME = STATE / "vm"
-DOCKER_SOCKET = COLIMA_HOME / "default/docker.sock"
-NAME = "eaststar-dedicated"
-ASSETS = (
-    ("https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-arm64",
-     "980ad8bf61a4ca370243f4cb41401a61276dcd2c2502bee7b9b86f9250169f34"),
-    ("https://github.com/lima-vm/lima/releases/download/v2.2.0/lima-2.2.0-Darwin-arm64.tar.gz",
-     "bbdef91774885a0d05f7b048c4eb89ae2bcf3a0c252ae7ca7934e63df76d93c3"),
-    ("https://download.docker.com/mac/static/stable/aarch64/docker-29.7.2.tgz",
-     "b8683ed19d1f06048a496f9b8429e2c71d0b088d475b7487c054ea3666c02a3c"),
-)
+STATE = Path.home() / "Library/Caches/EastStar" / ("native-" + INSTALL_ID)
+LOCK = STATE / "console.lock"
+STOP = STATE / "stop"
+EVENTS = STATE / "wheel"
+WINE_RELEASE = "wine-11.21-r1"
+WINE_URL = ("https://github.com/superwfox/EastStar-Runtime-MacOS/releases/download/"
+            f"{WINE_RELEASE}/eaststar-wine-11.21-macos-pruned.tar.xz")
+WINE_SHA256 = "bdbe3ed6078f7c5b0868d28ce884d65b05951bfefa2ebbfaf30b2e632c926134"
+WINE_APP = RUNTIME / "Wine Devel.app"
+WINE_ROOT = WINE_APP / "Contents/Resources/wine"
+WINE = WINE_ROOT / "bin/wine"
+WINESERVER = WINE_ROOT / "bin/wineserver"
+VERSION_FILE = ".eaststar-release"
 REQUIRED_FILES = (
     "NorthstarLauncher.exe", "r2ds.exe", "server.dll", "R2Northstar/Northstar.dll",
     "bin/x64_retail/tier0.dll", "bin/x64_retail/launcher.dll",
@@ -51,74 +56,6 @@ class LaunchError(Exception):
 
 def announce(message):
     print(message, flush=True)
-
-
-def run(args, *, capture=False, check=True, env=None, timeout=None):
-    result = subprocess.run(args, text=True, stdout=subprocess.PIPE if capture else None,
-                            stderr=subprocess.DEVNULL if capture and not check else None,
-                            check=False, env=env, timeout=timeout)
-    if check and result.returncode:
-        raise LaunchError(f"{Path(args[0]).name} {args[1]} 失败（退出码 {result.returncode}）。")
-    return result
-
-
-@contextlib.contextmanager
-def launch_lock():
-    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (STATE / "launch.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
-def download(url, digest, target):
-    curl = ["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--location",
-            "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
-            "--max-time", "240", "--output", str(target)]
-    if run([*curl, url], check=False).returncode:
-        run([*curl, "--noproxy", "*", url])
-    if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
-        raise LaunchError(f"下载校验失败（{url.rsplit('/', 1)[-1]}）。")
-
-
-def install_tools():
-    if (TOOLS / "bin/docker").is_file():
-        return
-    announce("正在下载并校验 Colima、Lima 和 Docker CLI。")
-    TOOLS.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=TOOLS.parent) as temporary:
-        staging = Path(temporary) / "install"
-        staging.mkdir()
-        archives = [Path(temporary) / name for name in ("colima", "lima.tar.gz", "docker.tgz")]
-        for (url, digest), archive in zip(ASSETS, archives):
-            download(url, digest, archive)
-        run(["/usr/bin/tar", "-xf", str(archives[1]), "-C", str(staging)])
-        run(["/usr/bin/tar", "-xf", str(archives[2]), "-C", str(temporary), "docker/docker"])
-        colima = staging / "bin/colima"
-        archives[0].replace(colima)
-        colima.chmod(0o755)
-        (Path(temporary) / "docker/docker").replace(staging / "bin/docker")
-        staging.replace(TOOLS)
-
-
-def vm_environment():
-    env = os.environ.copy()
-    env.update(COLIMA_HOME=str(COLIMA_HOME), LIMA_HOME=str(COLIMA_HOME / "_lima"),
-               DOCKER_CONFIG=str(STATE / "docker"),
-               PATH=f"{TOOLS / 'bin'}{os.pathsep}{env['PATH']}")
-    for key in ("DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "LIMA_INSTANCE"):
-        env.pop(key, None)
-    return env
-
-
-def colima(*args, **kwargs):
-    return run([str(TOOLS / "bin/colima"), *args], env=vm_environment(), **kwargs)
-
-
-def docker(*args, credentials=None, **kwargs):
-    env = vm_environment()
-    if credentials:
-        env.update(EASTSTAR_SERVER_ID=credentials["id"], EASTSTAR_SERVER_KEY=credentials["key"])
-    return run([str(TOOLS / "bin/docker"), "--host", f"unix://{DOCKER_SOCKET}", *args], env=env, **kwargs)
 
 
 def validate_slim():
@@ -202,188 +139,204 @@ def select_token():
     return entry
 
 
-def csv_fields(*fields):
-    out = io.StringIO()
-    csv.writer(out, lineterminator="\n").writerow(fields)
-    return out.getvalue().rstrip("\n")
+def windows_path(path):
+    return "Z:" + str(path).replace("/", "\\")
 
 
-def ensure_vm():
-    if DOCKER_SOCKET.is_socket() and docker("info", capture=True, check=False).returncode == 0:
+def release_stamp(directory):
+    try:
+        return (directory / VERSION_FILE).read_text(encoding="ascii").strip()
+    except (FileNotFoundError, UnicodeError):
+        return ""
+
+
+def download_wine(url, archive, verify):
+    checksum = hashlib.sha256()
+    try:
+        with urlopen(url, timeout=30) as response, archive.open("wb") as output:
+            for chunk in iter(lambda: response.read(256 * 1024), b""):
+                output.write(chunk)
+                checksum.update(chunk)
+    except HTTPError as error:
+        raise LaunchError(f"下载 Wine 失败（HTTP {error.code}）。请稍后重试。") from None
+    except (URLError, OSError, ValueError, HTTPException):
+        raise LaunchError("下载 Wine 失败。请检查网络、下载地址和磁盘空间。") from None
+    if verify and checksum.hexdigest() != WINE_SHA256:
+        raise LaunchError("Wine 下载包的 SHA-256 校验失败。请重试或核对发布资产。")
+
+
+def validate_wine_archive(archive):
+    app_name = WINE_APP.name
+    kinds = {}
+    links = []
+    with tarfile.open(archive, "r:xz") as contents:
+        for member in contents:
+            path = PurePosixPath(member.name)
+            if not path.parts or path.parts[0] != app_name or ".." in path.parts:
+                raise LaunchError("Wine 归档包含越界路径。")
+            name = str(path).casefold()
+            if name in kinds or not (member.isdir() or member.isfile() or member.issym()):
+                raise LaunchError("Wine 归档包含重复或不支持的条目。")
+            kinds[name] = member.issym()
+            if member.issym():
+                target = posixpath.normpath(posixpath.join(str(path.parent), member.linkname))
+                if not target.startswith(app_name + "/"):
+                    raise LaunchError("Wine 归档包含指向包外的软链接。")
+                links.append(target.casefold())
+    if any(target not in kinds for target in links):
+        raise LaunchError("Wine 归档包含悬空软链接。")
+    if any(kinds.get(str(parent)) for name in kinds for parent in PurePosixPath(name).parents):
+        raise LaunchError("Wine 归档尝试通过软链接写入文件。")
+
+
+def install_wine(candidate):
+    if not os.path.lexists(WINE_APP):
+        candidate.rename(WINE_APP)
         return
-    if run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], check=False).returncode:
-        announce("正在安装 Rosetta 2。")
-        run(["/usr/sbin/softwareupdate", "--install-rosetta"])
-    # Colima falls back to ~/.colima if COLIMA_HOME does not yet exist.
-    COLIMA_HOME.mkdir(mode=0o700, exist_ok=True)
-    (STATE / "docker").mkdir(mode=0o700, exist_ok=True)
-    announce("正在启动 EastStar 专用虚拟机。首次启动需要下载 Linux 基础镜像。")
-    colima("start", "--arch", "aarch64", "--vm-type", "vz", "--vz-rosetta",
-           "--port-forwarder", "grpc", "--mount-type", "virtiofs", "--mount", csv_fields(f"{SLIM}:w"),
-           "--cpu", "4", "--memory", "4", "--disk", "20", "--runtime", "docker",
-           "--ssh-config=false", "--activate=false", timeout=900)
+    # macOS can exchange two non-empty directories in one atomic operation.
+    swap = ctypes.CDLL(None, use_errno=True).renamex_np
+    swap.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    swap.restype = ctypes.c_int
+    if swap(os.fsencode(candidate), os.fsencode(WINE_APP), 0x00000002) != 0:
+        raise OSError(ctypes.get_errno(), "无法替换 Wine 运行时", str(WINE_APP))
 
 
-def ensure_guest_dns():
-    # Some Colima base images ship a resolver symlink without systemd-resolved.
-    colima("ssh", "--", "sh", "-c", """
-        if ! test -s /etc/resolv.conf; then
-            resolver=$(ip -4 route show default | awk '/^default via / {print $3; exit}')
-            test -n "$resolver" || exit 1
-            printf 'nameserver %s\\n' "$resolver" | sudo tee /run/eaststar-resolv.conf >/dev/null
-            sudo ln -sfn /run/eaststar-resolv.conf /etc/resolv.conf
-        fi
-    """)
+def ensure_wine():
+    url = os.environ.get("EASTSTAR_WINE_URL") or WINE_URL
+    verify = url == WINE_URL
+    # Mark custom installs separately so a later default launch rechecks official provenance.
+    stamp = WINE_RELEASE if verify else f"{WINE_RELEASE} custom {hashlib.sha256(url.encode()).hexdigest()}"
+    if not WINE_APP.is_symlink() and os.access(WINE, os.X_OK) and release_stamp(WINE_APP) == stamp:
+        return stamp
+    if urlsplit(url).scheme not in ("https", "http"):
+        raise LaunchError("EASTSTAR_WINE_URL 必须是 HTTP 或 HTTPS 下载地址。")
 
-
-def ensure_image():
-    fingerprint = hashlib.sha256()
-    for name in ("Dockerfile", "entrypoint.sh", "tui.sh", "ConsoleLauncher.cs"):
-        fingerprint.update((RUNTIME / name).read_bytes())
-    image = f"eaststar-runtime-macos:{fingerprint.hexdigest()[:12]}"
-    if docker("image", "inspect", image, capture=True, check=False).returncode:
-        announce("正在构建 EastStar 的 Wine 运行镜像。")
-        build_env = vm_environment()
-        build_env["DOCKER_BUILDKIT"] = "0"  # The pinned Docker CLI is distributed without buildx.
-        run([str(TOOLS / "bin/docker"), "--host", f"unix://{DOCKER_SOCKET}", "build",
-             "--platform", "linux/amd64", "--network", "host", "--tag", image, str(RUNTIME)],
-            env=build_env, timeout=900)
-    return image
-
-
-def container_state():
-    result = docker("inspect", "--format", "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
-                    NAME, capture=True, check=False)
-    return result.stdout.split() if result.returncode == 0 else []
-
-
-def follow_logs(*options):
-    cli = [str(TOOLS / "bin/docker"), "--host", f"unix://{DOCKER_SOCKET}", "logs", *options, NAME]
-    with subprocess.Popen(cli, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=vm_environment()) as process:
+    announce("正在下载精简 Wine 运行时（约 27 MiB）。" if verify else "正在从自定义地址下载 Wine 运行时。")
+    with tempfile.TemporaryDirectory(prefix=".wine-", dir=RUNTIME) as temporary:
+        work = Path(temporary)
+        archive = work / "wine.tar.xz"
+        download_wine(url, archive, verify)
+        announce("正在解压 Wine 运行时。")
         try:
-            for line in process.stdout:
-                if not line.startswith(b"\x1eEASTSTAR-TUI\t"):
-                    sys.stdout.buffer.write(line)
-                    sys.stdout.buffer.flush()
-        except KeyboardInterrupt:
-            process.terminate()
-            announce("已退出日志。双击 Stop.command 可关服。")
+            validate_wine_archive(archive)
+            subprocess.run(["/usr/bin/tar", "-xf", archive, "-C", work], check=True)
+        except (OSError, EOFError, LZMAError, tarfile.TarError, subprocess.SubprocessError) as error:
+            raise LaunchError("无法解压 Wine 运行时。请检查下载包和磁盘空间。") from error
+        candidate = work / WINE_APP.name
+        if not os.access(candidate / WINE.relative_to(WINE_APP), os.X_OK):
+            raise LaunchError("Wine 下载包缺少可执行文件。")
+        (candidate / VERSION_FILE).write_text(stamp + "\n", encoding="ascii")
+        install_wine(candidate)
+        (STATE / "prefix" / VERSION_FILE).unlink(missing_ok=True)
+    return stamp
+
+
+def wine_env():
+    return dict(os.environ, WINEPREFIX=str(STATE / "prefix"), WINEDEBUG="-all",
+                WINEDLLOVERRIDES="mshtml,winemenubuilder.exe,winedbg,winegstreamer=;d3d11,d3dcompiler_46=n,b",
+                EASTSTAR_TUI_STATE=windows_path(STATE))
+
+
+def prepare_console(env, stamp):
+    prefix = STATE / "prefix"
+    if not (prefix / "system.reg").is_file() or release_stamp(prefix) != stamp:
+        if prefix.exists():
+            shutil.rmtree(prefix)
+        announce("正在初始化专用 Wine 环境。")
+        subprocess.run([WINE, "wineboot", "--init"], cwd=SLIM, env=env, check=True, timeout=90)
+        (prefix / VERSION_FILE).write_text(stamp + "\n", encoding="ascii")
+
+    source = SLIM / "EastStarDedicatedServerStart.cs"
+    if not source.is_file():
+        raise LaunchError("Slim 缺少原版 EastStarDedicatedServerStart.cs。")
+    required = ('configPath = Path.Combine(directory,',
+                'start.Arguments = "-dedicated -multiple -eaststar-tui -port "',
+                'GetNumberOfConsoleInputEvents(handle, out available)',
+                'SupportsLogColor = GetConsoleMode(outputHandle, out originalOutputMode) &&',
+                'Console.Write(text + DefaultLogColor + new string(')
+    text = source.read_text(encoding="utf-8-sig")
+    if any(text.count(anchor) != 1 for anchor in required):
+        raise LaunchError("当前 Slim 的原版控制台源码与启动器不兼容。")
+    console = STATE / "WindowsConsole.cs"
+    with console.open("wb") as output:
+        subprocess.run(["/usr/bin/sed", "-f", RUNTIME / "windows-console.sed"], input=text.encode(),
+                       stdout=output, check=True)
+
+    mono = WINE_ROOT / "share/wine/mono/wine-mono-11.3.0/lib/mono/4.5/mcs.exe"
+    compiler_output = STATE / "ConsoleLauncher.exe"
+    subprocess.run([WINE, windows_path(mono), "-platform:x64", "-codepage:utf8", "-r:System.Security.dll",
+                    "-out:" + windows_path(compiler_output), windows_path(RUNTIME / "ConsoleLauncher.cs"),
+                    windows_path(console)], cwd=SLIM, env=env, check=True, timeout=45)
+    return compiler_output
 
 
 def start():
     validate_slim()
-    interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    with launch_lock():
-        if len(os.fsencode(COLIMA_HOME / "_lima/_networks/user-v2/user-v2_qemu.sock")) >= 104:
-            raise LaunchError("EastStar 的运行时目录过长，macOS 无法建立 VM 套接字。")
-        if DOCKER_SOCKET.is_socket() and container_state()[:1] == ["running"]:
-            has_console = docker("inspect", "--format", "{{.Config.Tty}}", NAME,
-                                 capture=True).stdout.strip() == "true"
-            if not has_console:
-                announce("EastStar 已在后台运行。双击 Stop.command 关服后，可用 Start.command 打开互动控制台。")
-        else:
-            entry = select_token()
-            if not entry:
-                return
-            has_console = interactive
-            console_options = []
-            if has_console:
-                if not (SLIM / "EastStarDedicatedServerStart.cs").is_file():
-                    raise LaunchError("Slim 缺少原版 EastStarDedicatedServerStart.cs，请重新生成开服包。")
-                console_options = [
-                    "--interactive", "--tty", "--env", "EASTSTAR_CONSOLE=tui",
-                    "--mount", "type=volume,source=eaststar-console,target=/wine-state",
-                ]
-            install_tools()
-            ensure_vm()
-            ensure_guest_dns()
-            image = ensure_image()
-            if container_state():
-                docker("rm", NAME, capture=True)
-            port = str(entry["port"])
-            guest_owner = colima("ssh", "--", "stat", "-c", "%u:%g", str(SLIM), capture=True).stdout.strip()
-            if not re.fullmatch(r"[1-9][0-9]*:[0-9]+", guest_owner):
-                raise LaunchError("无法确定虚拟机中的 Slim 目录权限。")
-            bind = csv_fields("type=bind", f"source={SLIM}", "target=/game")
-            docker("run", "--detach", "--init", "--platform", "linux/amd64", "--name", NAME,
-                   "--user", guest_owner, "--publish", f"{port}:{port}/udp", "--mount", bind,
-                   "--env", "EASTSTAR_SERVER_ID", "--env", "EASTSTAR_SERVER_KEY", "--env", f"EASTSTAR_PORT={port}",
-                   "--log-opt", "max-size=10m", "--log-opt", "max-file=3", *console_options, image, port,
-                   credentials=entry, capture=True)
-            announce(f"EastStar 正在启动，等待游戏监听 UDP {port}。")
-    if has_console:
-        if interactive:
-            with (STATE / "console.lock").open("a") as console_lock:
-                try:
-                    fcntl.flock(console_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    raise LaunchError("这个专用服已在另一个 Terminal 窗口打开。") from None
-                cli = [str(TOOLS / "bin/docker"), "--host", f"unix://{DOCKER_SOCKET}"]
-                status = attach_console(
-                    [*cli, "attach", "--sig-proxy=false", NAME],
-                    [*cli, "exec", "--interactive", NAME, "sh", "-c",
-                     'until test -f /tmp/eaststar/wheel; do sleep 1; done; exec cat >> /tmp/eaststar/wheel'],
-                    vm_environment(),
-                )
-                if status:
-                    raise LaunchError(f"互动控制台退出（{status}）。可用 Stop.command 清理运行环境。")
-        else:
-            announce("EastStar 的互动控制台已在运行。用 Terminal 打开 Start.command 可重新连接。")
-        return
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
-        state = container_state()
-        if state == ["running", "healthy"]:
-            announce("EastStar 游戏进程已监听。按 Ctrl+C 退出日志，双击 Stop.command 关服。")
-            follow_logs("--follow", "--tail", "100")
-            return
-        if state[:1] != ["running"] or state[-1] == "unhealthy":
-            break
-        time.sleep(2)
-    follow_logs("--tail", "100")
-    raise LaunchError("EastStar 未能监听开服码指定的 UDP 端口。请查看上方启动日志。")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise LaunchError("请在 Terminal 里打开 Start.command。")
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LaunchError("这个专用服已在另一个 Terminal 窗口运行。") from None
+        STOP.unlink(missing_ok=True)
+        entry = select_token()
+        if entry is None:
+            return 0
+        stamp = ensure_wine()
+        env = wine_env()
+        try:
+            console = prepare_console(env, stamp)
+            if STOP.exists():
+                return 0
+            env.update(EASTSTAR_SERVER_ID=entry["id"], EASTSTAR_SERVER_KEY=entry["key"])
+            EVENTS.write_bytes(b"")
+            return attach_console([WINE, windows_path(console), str(entry["port"])], SLIM, env, EVENTS, STOP)
+        finally:
+            subprocess.run([WINESERVER, "-k"], env=wine_env(), stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False, timeout=10)
+            STOP.unlink(missing_ok=True)
 
 
 def stop():
-    if not COLIMA_HOME.is_dir():
+    if not LOCK.exists():
         announce("EastStar 尚未启动。")
-        return
-    with launch_lock():
-        status = container_state() if DOCKER_SOCKET.is_socket() else []
-        if status[:1] == ["running"]:
-            announce("正在关闭 EastStar。")
-            interactive = docker("inspect", "--format", "{{.Config.Tty}}", NAME,
-                                 capture=True).stdout.strip() == "true"
-            if interactive:
-                request = docker("exec", NAME, "sh", "-c",
-                                 "mkdir -p /tmp/eaststar && touch /tmp/eaststar/stop",
-                                 capture=True, check=False)
-                if request.returncode == 0:
-                    try:
-                        docker("wait", NAME, capture=True, timeout=25)
-                    except subprocess.TimeoutExpired:
-                        pass
-            if container_state()[:1] == ["running"]:
-                docker("stop", "--time", "25", NAME, capture=True)
-        if status:
-            docker("rm", NAME, capture=True)
-        if colima("status", capture=True, check=False).returncode == 0:
-            colima("stop", timeout=90)
-    announce("EastStar 已关闭。")
+        return 0
+    with LOCK.open("a") as lock:
+        deadline = time.monotonic() + 35
+        requested = False
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                STOP.touch()
+                if not requested:
+                    announce("正在关闭 EastStar。")
+                    requested = True
+                time.sleep(0.2)
+            else:
+                STOP.unlink(missing_ok=True)
+                announce("EastStar 已关闭。")
+                return 0
+        raise LaunchError("关服请求已发出，但控制台尚未退出。")
 
 
 def main():
     os.umask(0o077)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
     try:
-        {"start": start, "stop": stop}[sys.argv[1]]()
+        return {"start": start, "stop": stop}[sys.argv[1]]()
     except KeyboardInterrupt:
-        announce("操作已中断。已启动的服务器可用 Stop.command 关闭。")
         return 130
-    except (OSError, LaunchError, subprocess.TimeoutExpired) as error:
+    except (OSError, LaunchError, subprocess.SubprocessError) as error:
         announce(f"EastStar：{error}")
         return 1
-    return 0
 
 
 if __name__ == "__main__":

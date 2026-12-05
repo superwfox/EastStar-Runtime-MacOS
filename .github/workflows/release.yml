@@ -26,16 +26,13 @@ jobs:
       - name: Validate and package the runtime
         shell: bash
         run: |
-          for script in Start.command Stop.command runtime/launch.sh; do
+          for script in Start.command Stop.command scripts/prune_wine.sh; do
             bash -n "$script"
-          done
-          for script in runtime/entrypoint.sh runtime/tui.sh; do
-            sh -n "$script"
           done
 
           git archive --format=zip --prefix=EastStar-Runtime-MacOS/ \
             --output="$RUNNER_TEMP/$ASSET_NAME" "$GITHUB_SHA" \
-            README.md Start.command Stop.command runtime
+            README.md Start.command Stop.command runtime scripts
 
           python3 - <<'PY'
           import os
@@ -54,15 +51,16 @@ jobs:
                   raise SystemExit(f"Corrupt ZIP entry: {damaged}")
               for entry in archive.infolist():
                   name = Path(entry.filename)
-                  if name.name.casefold() == "token.json" or name.suffix.casefold() in {
+                  parts = {part.casefold() for part in name.parts}
+                  if parts & {"token.json", "wine devel.app", "eaststar-dedicated-slim", "dist"} or name.suffix.casefold() in {
                       ".7z", ".dll", ".exe", ".rpak", ".starpak", ".vpk",
                   }:
                       raise SystemExit(f"Unexpected runtime asset: {entry.filename}")
-              for name in ("Start.command", "Stop.command", "runtime/entrypoint.sh", "runtime/tui.sh"):
+              for name in ("Start.command", "Stop.command", "scripts/prune_wine.sh"):
                   if not (archive.getinfo(root + name).external_attr >> 16) & stat.S_IXUSR:
                       raise SystemExit(f"ZIP entry is not executable: {name}")
-              for name in ("README.md", "runtime/Dockerfile", "runtime/runtime.py",
-                           "runtime/terminal.py", "runtime/ConsoleLauncher.cs"):
+              for name in ("README.md", "runtime/runtime.py", "runtime/terminal.py", "runtime/ConsoleLauncher.cs",
+                           "runtime/windows-console.sed", "scripts/wine-x64-whitelist.txt"):
                   archive.getinfo(root + name)
           PY
 

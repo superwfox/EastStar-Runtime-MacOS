@@ -10,8 +10,8 @@ using System.Threading;
 
 internal static class ConsoleLauncher
 {
-    private const string EventsFile = @"Z:\tmp\eaststar\wheel";
-    private const string StopFile = @"Z:\tmp\eaststar\stop";
+    private static readonly string EventsFile = Path.Combine(Environment.GetEnvironmentVariable("EASTSTAR_TUI_STATE"), "wheel");
+    private static readonly string StopFile = Path.Combine(Environment.GetEnvironmentVariable("EASTSTAR_TUI_STATE"), "stop");
     private static readonly StringBuilder EventLine = new StringBuilder();
     private static readonly Regex LogStyle =
         new Regex(@"\x1b\[(?:39;49|38;2;([0-9]{1,3});([0-9]{1,3});([0-9]{1,3});49)m");

@@ -1,4 +1,4 @@
 #!/bin/bash
 set -eu
 root=$(cd -- "$(dirname -- "$0")" && pwd -P)
-exec /bin/bash "$root/runtime/launch.sh" stop
+exec /usr/bin/python3 -B "$root/runtime/runtime.py" stop

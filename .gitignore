@@ -1,5 +1,8 @@
-/EastStar-Dedicated-Slim/
+EastStar-Dedicated-Slim/
+runtime/Wine Devel.app/
+runtime/.wine-*/
+dist/
 token.json
-*.7z
-/.DS_Store
 __pycache__/
+*.pyc
+.DS_Store
