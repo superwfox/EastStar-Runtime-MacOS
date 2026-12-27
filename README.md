@@ -22,6 +22,8 @@ EastStar-Runtime-MacOS/
     └── vpk/
 ```
 
+macOS 控制台直接启动 Slim 中的 `NorthstarLauncher.exe`，无需额外复制 `r2ds.exe` 或 `r2ds.bat`。
+
 若 Finder 拒绝运行，从 Terminal 执行 `/bin/bash`，把 `Start.command` 拖到命令后，按回车。关服脚本也可这样运行。
 
 ## 互动控制台

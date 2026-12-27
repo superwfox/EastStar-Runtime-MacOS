@@ -42,7 +42,7 @@ WINE = WINE_ROOT / "bin/wine"
 WINESERVER = WINE_ROOT / "bin/wineserver"
 VERSION_FILE = ".eaststar-release"
 REQUIRED_FILES = (
-    "NorthstarLauncher.exe", "r2ds.exe", "server.dll", "R2Northstar/Northstar.dll",
+    "NorthstarLauncher.exe", "server.dll", "R2Northstar/Northstar.dll",
     "bin/x64_retail/tier0.dll", "bin/x64_retail/launcher.dll",
     "bin/x64_dedi/d3d11.dll", "bin/x64_dedi/GFSDK_SSAO.win64.dll",
     "bin/x64_dedi/GFSDK_TXAA.win64.dll", "r2/GameInfo.txt", "r2/paks/Win64/patch_master.rpak",
